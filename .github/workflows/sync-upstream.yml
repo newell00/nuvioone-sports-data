@@ -1,0 +1,63 @@
+name: Sync upstream backup
+
+# Daily backup of zoga2o3-ops/nuvioone-sports-data into this fork.
+# Adds only: never deletes a branch or overwrites history.
+# - New upstream branch: copied in.
+# - Upstream moved forward: fast-forwarded.
+# - Upstream rewrote history: their version saved as upstream-<branch>-<date>, ours kept.
+# - Upstream gone or private: the run fails and the backup stays as it was.
+
+on:
+  schedule:
+    - cron: "37 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Copy upstream branches
+        env:
+          TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          UPSTREAM: https://github.com/zoga2o3-ops/nuvioone-sports-data.git
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then echo "::error::Add the BACKUP_TOKEN secret first."; exit 1; fi
+          git init -q backup && cd backup
+          git remote add upstream "$UPSTREAM"
+          git remote add fork "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --no-tags upstream '+refs/heads/*:refs/remotes/upstream/*'
+          git fetch -q --no-tags fork '+refs/heads/*:refs/remotes/fork/*'
+          stamp=$(date -u +%Y%m%d-%H%M)
+          for branch in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/upstream/); do
+            new=$(git rev-parse "refs/remotes/upstream/$branch")
+            target=$branch
+            [ "$branch" = sync ] && target=upstream-sync   # never touch this workflow's branch
+            if old=$(git rev-parse -q --verify "refs/remotes/fork/$target"); then
+              [ "$old" = "$new" ] && { echo "$branch: up to date"; continue; }
+              if git merge-base --is-ancestor "$old" "$new"; then
+                git push -q fork "$new:refs/heads/$target"
+                echo "$branch: updated"
+              else
+                # Rewritten upstream. Keep ours; follow theirs on the latest saved copy if it still lines up.
+                saved=$(git for-each-ref --sort=-refname --format='%(refname:strip=3)' "refs/remotes/fork/upstream-$branch-*" | head -1)
+                if [ -n "$saved" ] && git merge-base --is-ancestor "refs/remotes/fork/$saved" "$new"; then
+                  git push -q fork "$new:refs/heads/$saved"
+                  echo "$branch: rewritten upstream, updated saved copy $saved"
+                else
+                  git push -q fork "$new:refs/heads/upstream-$branch-$stamp"
+                  echo "::warning::$branch was rewritten upstream. Kept ours; saved theirs as upstream-$branch-$stamp."
+                fi
+              fi
+            else
+              git push -q fork "$new:refs/heads/$target"
+              echo "$branch: new, copied"
+            fi
+          done
